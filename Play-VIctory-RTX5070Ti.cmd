@@ -34,8 +34,12 @@ if not exist "%runner%" (
   exit /b 2
 )
 
-rem Cache & lighting
+rem Cache & lighting:
+rem - VICTORY_AMBIENT_AIR=1.5 + VICTORY_AMBIENT_MARCH=1.5 clamp scattered light
+rem   and zero NaN/Inf froxels and raymarched in-scatter pixels (prevents black
+rem   or white patches floating across the screen).
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
+if not defined VICTORY_AMBIENT_MARCH set "VICTORY_AMBIENT_MARCH=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=constant:0.8"
 
@@ -66,16 +70,16 @@ if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=0"
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 
-rem Fast async texture streaming (4 below-normal copy-queue workers, 96 MiB in-flight,
+rem Fast async texture streaming (4 normal-priority copy-queue workers, 160 MiB in-flight,
 rem automatically throttled by residency.rs under real RAM/commit pressure).
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_UPLOAD_AHEAD_THREADS set "VICTORY_UPLOAD_AHEAD_THREADS=4"
-if not defined VICTORY_UPLOAD_AHEAD_MB set "VICTORY_UPLOAD_AHEAD_MB=96"
+if not defined VICTORY_UPLOAD_AHEAD_MB set "VICTORY_UPLOAD_AHEAD_MB=160"
 
-rem DirectStorage I/O & BCPack decoding at NORMAL priority (12 workers) so both
-rem world objects/geometry and textures stream in quickly without starving behind
-rem spinning title threads. Keep 256 MiB staging for 32 GB Windows commit headroom.
-if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=12"
+rem DirectStorage I/O & BCPack decoding at NORMAL priority (8 workers = 1 per
+rem physical Zen 5 core so world objects/textures stream fast without starving
+rem async copy-queue uploads or the render/submit threads).
+if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=8"
 if not defined VICTORY_DSTORAGE_STAGING_MB set "VICTORY_DSTORAGE_STAGING_MB=256"
 
 rem Stop NVIDIA D3D12 background shader recompile threads from stealing cores
@@ -83,42 +87,43 @@ rem and stalling frames for minutes after loading.
 if not defined VICTORY_D3D12_BACKGROUND set "VICTORY_D3D12_BACKGROUND=0"
 
 rem Fast, artifact-free texture streaming on Zen 5 (VAES+AVX-512 0.007 ms/MB digest):
-rem - VICTORY_PAGE_WRITES=1 wakes placed texture slots 2 frames after DirectStorage
-rem   writes their physical pages so streamed textures never stay unloaded.
+rem - Keep VICTORY_PAGE_WRITES unset (upstream mode 1 = guards only) so DirectStorage
+rem   writes do not flood the bindless texture queue while BAKE_PAGE_WRITTEN and
+rem   REMAPPED still wake bakes and newly mapped textures immediately.
 rem - VICTORY_TEXTURE_GUARD=0 prevents pixelated colour-noise artifacts on skin/phone/decals.
-rem - Leave VICTORY_TEXTURE_STAGE_MB unset so Pareto Residency prefetch_limit() stays active!
-if not defined VICTORY_PAGE_WRITES set "VICTORY_PAGE_WRITES=1"
+rem - VICTORY_EARLY_TEXTURES_MS=50 + VICTORY_TEXTURE_STAGE_MS=200 let loading frames
+rem   and 3x catch-up drain the initial texture backlog rapidly instead of stalling
+rem   surfaces grey/black for minutes.
 if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=0"
 if not defined VICTORY_RECHECK_FAST set "VICTORY_RECHECK_FAST=0"
-if not defined VICTORY_PARTIAL_RECHECK_FRAMES set "VICTORY_PARTIAL_RECHECK_FRAMES=8"
-if not defined VICTORY_EARLY_TEXTURES_MS set "VICTORY_EARLY_TEXTURES_MS=30"
-if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=35"
+if not defined VICTORY_PARTIAL_RECHECK_FRAMES set "VICTORY_PARTIAL_RECHECK_FRAMES=6"
+if not defined VICTORY_EARLY_TEXTURES_MS set "VICTORY_EARLY_TEXTURES_MS=50"
+if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=200"
 
-rem 16 GB VRAM tuning (RTX 5070 Ti) for native 4K targets + sparse-mip textures:
-rem - VICTORY_CARD_BUFFERS_MB=2048 uses full 16 GB auto ceiling so large compute buffers
-rem   stay in GDDR7 instead of falling back over PCIe.
-rem - VICTORY_WINDOWS_BAR_MB=1024 places dynamic vertex/index/constant windows in ReBAR
-rem   GPU_UPLOAD memory (auto-guarded at 80%% VRAM budget and skipped if unsupported).
+rem 16 GB VRAM tuning (RTX 5070 Ti) for native 4K targets + fast async textures:
+rem - VICTORY_LEVELS_MIN_KB=4096 lets all 1-4 MiB textures stream on the async copy
+rem   queue (VICTORY_UPLOAD_AHEAD=1) while huge 4K textures (>= 4 MiB) still allocate
+rem   mips on demand to stay comfortably inside 16 GB VRAM.
+rem - Keep VICTORY_WINDOWS_BAR_MB=0 (off): single-buffered GPU_UPLOAD windows race
+rem   with multi-frame in-flight draws on NVIDIA and cause black geometry artifacts.
+rem - VICTORY_CARD_BUFFERS_MB=2048 keeps compute buffers in GDDR7.
 rem - VICTORY_READBACK_POOL=1 pools D3D12 readback buffers for zero-alloc water readbacks.
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
-if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=1024"
+if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=4096"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=2048"
-if not defined VICTORY_WINDOWS_BAR_MB set "VICTORY_WINDOWS_BAR_MB=1024"
 if not defined VICTORY_READBACK_POOL set "VICTORY_READBACK_POOL=1"
 if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=3072"
 if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=95"
 
-rem Ryzen 7 9700X (8C/16T Zen 5, 32 GB RAM) balanced worker sizing:
-rem - VICTORY_WIDE_SPIN=150 keeps wide/land/view worker pools awake for 150 us to eliminate
-rem   hundreds of ~50-500 us Windows Condvar wakeups per frame.
-rem - VICTORY_LAND_SKIP=1 skips re-landing pieces already landed by an earlier fetch.
+rem Ryzen 7 9700X (8C/16T Zen 5, 32 GB RAM) balanced worker sizing without
+rem core-starving spin loops (keep VICTORY_WIDE_SPIN=0 so DirectStorage and
+rem async copy-queue workers always get immediate CPU time).
 if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=4"
 if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=4"
 if not defined VICTORY_VIEW_THREADS set "VICTORY_VIEW_THREADS=4"
-if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=8"
-if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=150"
-if not defined VICTORY_LAND_SKIP set "VICTORY_LAND_SKIP=1"
+if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=6"
+if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=0"
 
 rem Safe NVIDIA defaults for renderer ports & async list translation.
 rem Ports 6 & 7 save 2-5 ms/frame safely on NVIDIA.
@@ -139,6 +144,6 @@ if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 
 rem Concise 5-second FPS/CPU/GPU/VRAM/texture-streaming/water-readback breakdown in console.
-if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,victory_gpu::tiles=info,victory_gpu::residency=info,victory_gpu::texture::ahead=info,victory_gpu::texback=info,warn"
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,victory_gpu::tiles=info,victory_gpu::residency=info,victory_gpu::texture::ahead=info,victory_gpu::texback=info,victory_gpu::ambient=info,warn"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
 exit /b %errorlevel%
