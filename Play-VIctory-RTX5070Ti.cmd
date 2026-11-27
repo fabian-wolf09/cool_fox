@@ -95,19 +95,30 @@ if not defined VICTORY_EARLY_TEXTURES_MS set "VICTORY_EARLY_TEXTURES_MS=30"
 if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=35"
 
 rem 16 GB VRAM tuning (RTX 5070 Ti) for native 4K targets + sparse-mip textures:
+rem - VICTORY_CARD_BUFFERS_MB=2048 uses full 16 GB auto ceiling so large compute buffers
+rem   stay in GDDR7 instead of falling back over PCIe.
+rem - VICTORY_WINDOWS_BAR_MB=1024 places dynamic vertex/index/constant windows in ReBAR
+rem   GPU_UPLOAD memory (auto-guarded at 80%% VRAM budget and skipped if unsupported).
+rem - VICTORY_READBACK_POOL=1 pools D3D12 readback buffers for zero-alloc water readbacks.
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=1024"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=1024"
+if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=2048"
+if not defined VICTORY_WINDOWS_BAR_MB set "VICTORY_WINDOWS_BAR_MB=1024"
+if not defined VICTORY_READBACK_POOL set "VICTORY_READBACK_POOL=1"
 if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=3072"
 if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=95"
 
 rem Ryzen 7 9700X (8C/16T Zen 5, 32 GB RAM) balanced worker sizing:
+rem - VICTORY_WIDE_SPIN=150 keeps wide/land/view worker pools awake for 150 us to eliminate
+rem   hundreds of ~50-500 us Windows Condvar wakeups per frame.
+rem - VICTORY_LAND_SKIP=1 skips re-landing pieces already landed by an earlier fetch.
 if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=4"
 if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=4"
 if not defined VICTORY_VIEW_THREADS set "VICTORY_VIEW_THREADS=4"
 if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=8"
-if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=0"
+if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=150"
+if not defined VICTORY_LAND_SKIP set "VICTORY_LAND_SKIP=1"
 
 rem Safe NVIDIA defaults for renderer ports & async list translation.
 rem Ports 6 & 7 save 2-5 ms/frame safely on NVIDIA.
@@ -127,7 +138,7 @@ if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=0"
 if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 
-rem Concise 5-second FPS/CPU/GPU/VRAM/texture-streaming breakdown in console.
-if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,victory_gpu::tiles=info,victory_gpu::residency=info,victory_gpu::texture::ahead=info,warn"
+rem Concise 5-second FPS/CPU/GPU/VRAM/texture-streaming/water-readback breakdown in console.
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,victory_gpu::tiles=info,victory_gpu::residency=info,victory_gpu::texture::ahead=info,victory_gpu::texback=info,warn"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
 exit /b %errorlevel%
