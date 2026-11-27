@@ -39,12 +39,13 @@ if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=constant:0.8"
 
-rem Output resolution & sharpness for 2560x1440 monitor + RTX 5070 Ti 16 GB:
-rem Native 1440p output with 0.75 render scale (= 1920x1080 internal, vs blurry
-rem 1280x720 at 1080p*2/3) for sharp mip LOD and textures without 4K VRAM pressure.
-rem Override with e.g. set VICTORY_RENDER_SCALE=1.0 for full native 1440p.
-if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=2560x1440"
-if not defined VICTORY_RENDER_SCALE set "VICTORY_RENDER_SCALE=0.75"
+rem Output resolution & sharpness for RTX 5070 Ti 16 GB:
+rem Native 1920x1080 (render scale 1.0, tested in res-4) gives the exact same
+rem crisp 1080p internal resolution as 1440p*0.75 while cutting backbuffer/post-FX
+rem pixel count by 44% and freeing ~800 MB VRAM for textures.
+rem Override e.g.: set VICTORY_OUTPUT=2560x1440 & set VICTORY_RENDER_SCALE=0.75
+if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=1920x1080"
+if not defined VICTORY_RENDER_SCALE set "VICTORY_RENDER_SCALE=1.0"
 
 rem CRITICAL: keep async submission enabled even with VICTORY_THIN=0 so
 rem submission prep never blocks the title's render thread (and Port 7 works).
@@ -67,38 +68,44 @@ if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=0"
 
-rem Fast async texture streaming (4 below-normal copy-queue workers, 96 MiB in-flight)
+rem Fast async texture streaming (4 below-normal copy-queue workers, 64 MiB in-flight
+rem to stay well inside 32 GB Windows commit headroom).
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_UPLOAD_AHEAD_THREADS set "VICTORY_UPLOAD_AHEAD_THREADS=4"
-if not defined VICTORY_UPLOAD_AHEAD_MB set "VICTORY_UPLOAD_AHEAD_MB=96"
+if not defined VICTORY_UPLOAD_AHEAD_MB set "VICTORY_UPLOAD_AHEAD_MB=64"
 
-rem Fast DirectStorage BCPack decompression & NVMe I/O without starving frame threads
-if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=10"
+rem DirectStorage I/O & BCPack decoding at below-normal priority (keep default 256 MiB
+rem staging so 32 GB Windows commit stays healthy).
+if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=8"
 if not defined VICTORY_DSTORAGE_PRIORITY set "VICTORY_DSTORAGE_PRIORITY=below"
-if not defined VICTORY_DSTORAGE_STAGING_MB set "VICTORY_DSTORAGE_STAGING_MB=512"
+if not defined VICTORY_DSTORAGE_STAGING_MB set "VICTORY_DSTORAGE_STAGING_MB=256"
 
 rem Stop NVIDIA D3D12 background shader recompile threads from stealing cores
 rem and stalling frames for minutes after loading.
 if not defined VICTORY_D3D12_BACKGROUND set "VICTORY_D3D12_BACKGROUND=0"
 
-rem Crisp, fast-streaming textures on Zen 5 (VAES+AVX-512 texture digest):
-rem - VICTORY_TEXTURE_GUARD=0 eliminates skin/phone/decal colour noise from blind writes.
-rem - Faster partial-mip & in-place rechecks promote high-res mips ~3-5x sooner.
-rem - Larger stage & early preload budgets drain world texture backlogs rapidly.
-if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=0"
-if not defined VICTORY_RECHECK_FAST set "VICTORY_RECHECK_FAST=1"
-if not defined VICTORY_PARTIAL_RECHECK_FRAMES set "VICTORY_PARTIAL_RECHECK_FRAMES=6"
-if not defined VICTORY_EARLY_TEXTURES_MS set "VICTORY_EARLY_TEXTURES_MS=24"
-if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=45"
-if not defined VICTORY_TEXTURE_STAGE_MB set "VICTORY_TEXTURE_STAGE_MB=128"
+rem Smooth FPS + reliable texture streaming:
+rem - VICTORY_PAGE_WRITES=1 wakes placed texture slots 2 frames after DirectStorage
+rem   writes their physical pages so streamed textures (hair/clothes/walls) never get stuck.
+rem - VICTORY_TEXTURE_GUARD=1 + EVERY=4 avoids per-frame full-texture lock stalls while
+rem   catching blind writes 2x faster than upstream (8).
+rem - Leave VICTORY_TEXTURE_STAGE_MB unset so Pareto Residency prefetch_limit() stays active!
+rem - Keep VICTORY_TEXTURE_STAGE_MS=20 (3x catchup = 60 ms max) to prevent 135 ms frame stalls.
+if not defined VICTORY_PAGE_WRITES set "VICTORY_PAGE_WRITES=1"
+if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=1"
+if not defined VICTORY_TEXTURE_GUARD_EVERY set "VICTORY_TEXTURE_GUARD_EVERY=4"
+if not defined VICTORY_RECHECK_FAST set "VICTORY_RECHECK_FAST=0"
+if not defined VICTORY_PARTIAL_RECHECK_FRAMES set "VICTORY_PARTIAL_RECHECK_FRAMES=8"
+if not defined VICTORY_EARLY_TEXTURES_MS set "VICTORY_EARLY_TEXTURES_MS=16"
+if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=20"
 
-rem 16 GB VRAM tuning (RTX 5070 Ti): maximize sharp texture residency while
-rem avoiding WDDM PCIe paging ("the card has no room for more").
+rem 16 GB VRAM tuning (RTX 5070 Ti): keep 1024 KiB sparse-mip floor so 1-2 MiB
+rem textures do not waste VRAM on unmapped mip0s and starve later textures.
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
-if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=2048"
+if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=1024"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=1024"
-if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=2560"
+if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048"
 if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=95"
 
 rem Ryzen 7 9700X (8C/16T Zen 5, 32 GB RAM) balanced worker sizing:
@@ -118,16 +125,15 @@ rem   set VICTORY_PORT_CONSTANTS=1    (~6 ms saved)
 rem   set VICTORY_PORT_CBV=1          (~4.7 ms saved; re-keys shader cache)
 rem   set VICTORY_THIN=1              (async list translation; set VICTORY_THIN_THREADS=5)
 rem   set VICTORY_JOIN_PARTS=8        (parallel submission join)
-rem   set VICTORY_RENDER_SCALE=1.0    (full native 2560x1440 render resolution)
-rem   set VICTORY_TEXTURE_GUARD=1     (save a few ms CPU if skin/phone noise is absent)
+rem   set VICTORY_OUTPUT=2560x1440    (native 1440p; combine with VICTORY_RENDER_SCALE=0.75)
+rem   set VICTORY_TEXTURE_GUARD=0     (hash every check if skin/phone colour noise appears)
 rem   set VICTORY_FRAME_INTERVAL_MS=16.667 (60 FPS frame pacing)
 if not defined VICTORY_THIN set "VICTORY_THIN=0"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=0"
 if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 
-rem Live F3 performance panel + concise 5-second FPS/CPU/GPU/VRAM breakdown in console.
-if not defined VICTORY_PANEL set "VICTORY_PANEL=1"
-if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,warn"
+rem Concise 5-second FPS/CPU/GPU/VRAM/texture-streaming breakdown in console.
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=victory_gpu::host=info,victory_gpu::queue::behind=info,victory_gpu::tiles=info,victory_gpu::residency=info,victory_gpu::texture::ahead=info,warn"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
 exit /b %errorlevel%
