@@ -2608,8 +2608,9 @@ impl State {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
             return;
         }
+        let early_bytes = if crate::residency::pressured() { 64 << 20 } else { 128 << 20 };
         let budget = if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            (early_ms, early_bytes)
         } else {
             return;
         };
@@ -2731,7 +2732,7 @@ impl State {
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
                 if crate::residency::limited_host_ram() {
-                    base.min(128 << 20)
+                    base.min(192 << 20)
                 } else {
                     base
                 }

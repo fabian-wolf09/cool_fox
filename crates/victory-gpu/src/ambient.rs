@@ -357,8 +357,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef MARCH
 RWTexture2D<float4> marched : register(u0);
-// No more than a multiple of the room's light as the last seconds showed
-// it (`air` is that multiple here); the hue and the fourth channel stay.
+// No more than a multiple of the room's light (or constant level) as the last
+// seconds showed it (`air` is that multiple here); the hue and alpha stay,
+// while NaN/Inf values are zeroed so they cannot streak across the screen.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void clear_march(uint3 at : SV_DispatchThreadID) {
@@ -366,11 +367,16 @@ void clear_march(uint3 at : SV_DispatchThreadID) {
     marched.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float4 c = marched[at.xy];
+    float a = ((asuint(c.a) & 0x7f800000u) == 0x7f800000u) ? 1.0 : c.a;
     // (NaN or infinity: tested as in `keep`.)
-    if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) { marched[at.xy] = float4(0.0, 0.0, 0.0, c.a); return; }
-    float cap = air * dot(cells[CELLS].rgb, LUMA);
+    if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) { marched[at.xy] = float4(0.0, 0.0, 0.0, a); return; }
+    float cap = constant > 0.0 ? (air * constant) : (air * dot(cells[CELLS].rgb, LUMA));
     float has = dot(c.rgb, LUMA);
-    if (has > cap) marched[at.xy] = float4(c.rgb * (cap / has), c.a);
+    if (has > cap) {
+        marched[at.xy] = float4(c.rgb * (cap / has), a);
+    } else if (a != c.a) {
+        marched[at.xy] = float4(c.rgb, a);
+    }
 }
 #endif
 
@@ -421,6 +427,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
+        found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
         light[p] = pack(found);
         return;
     }
@@ -659,10 +666,16 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     let Some(clamp) = &pass.march else {
         return false;
     };
-    // (The slow mean: none with the constant, none before a keeping.)
-    if !matches!(set(), Set::Estimate(_)) || !KEPT.load(Ordering::Relaxed) {
-        return false;
-    }
+    let constant = match set() {
+        Set::Off => return false,
+        Set::Estimate(_) => {
+            if !KEPT.load(Ordering::Relaxed) {
+                return false;
+            }
+            0.0f32
+        }
+        Set::Constant(level) => level,
+    };
     let Some(copy) = crate::resource::host_copy(image) else {
         return false;
     };
@@ -694,6 +707,7 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let mut words = [0u32; 11];
+    words[1] = constant.to_bits();
     words[10] = march().to_bits();
     let l = &list.list;
     // (The title's gathers before it wrote the image through other views.)

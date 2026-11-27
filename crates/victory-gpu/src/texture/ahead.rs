@@ -32,10 +32,10 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 96 << 20;
-const MOST_HIGH_RAM: u64 = 128 << 20;
+const MOST: u64 = 128 << 20;
+const MOST_HIGH_RAM: u64 = 192 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (8 << 20, 48);
+const BATCH: (u64, usize) = (16 << 20, 64);
 
 /// Maximum in-flight title bytes allowed on the async copy queue.
 /// Scales down dynamically under real memory pressure, rather than throttling
@@ -245,14 +245,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
-                    .spawn(move || {
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                        };
-                        // SAFETY: pseudo-handle of the calling worker thread.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                        worker.work();
-                    })
+                    .spawn(move || worker.work())
                     .ok()?;
             }
             Some(Queue(queue))

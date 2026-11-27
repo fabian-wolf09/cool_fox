@@ -518,17 +518,21 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let exact = emit_forms(c, native, p, st, io, res);
+    let (exact, saw_wide_refusal) = emit_forms_tracked(c, native, p, st, io, res);
     // A branch on a mask operation's SCC is the wave's ([`structure::Structured::wave_scc`],
     // #66) and needs every lane where it stands. A program none of whose forms gives it that
     // is taken with those branches split per lane, as before #66: inexact where an arm runs
     // lanes whose own bit went the other way, but drawn. Dropped, its dispatch leaves what
     // it writes unwritten, and the title read that back as a pointer: a write to 0 at
     // +0x23cf683 loading the boat cutscene (#80) right after `ff6fdf23ce0b9048` failed so.
+    // Also trigger when a Wave32 retry form inside `emit_forms_tracked` (without early-outs,
+    // without skips, or local waves) was blocked solely by `WAVE_WIDE_ELSEWHERE`, even if
+    // `original` failed earlier with a divergent mask exchange or `wave Some(64)`.
     // `VICTORY_LANE_SPLIT=exact` refuses such a program instead.
-    let refused_wide = matches!(&exact,
-        Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVE_WIDE_ELSEWHERE);
-    if !refused_wide || st.wave_scc.is_empty() || std::env::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "exact") {
+    if exact.is_ok()
+        || !saw_wide_refusal
+        || std::env::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "exact")
+    {
         return exact;
     }
     let again = structure::with_per_lane(|| {
@@ -554,9 +558,27 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_forms_tracked(c, native, p, st, io, res).0
+}
+
+fn emit_forms_tracked(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> (Result<HostShader, ShaderError>, bool) {
+    let saw_wide_refusal = std::cell::Cell::new(false);
+    let note_refusal = |r: &Result<(HostShader, Option<u32>), ShaderError>| {
+        if matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVE_WIDE_ELSEWHERE) {
+            saw_wide_refusal.set(true);
+        }
+    };
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    note_refusal(&original);
     // Keep the general wave-wide form opt-in: the game run lost the GPU after these
     // barriers were enabled automatically for every one-wave group. The insertion guard
     // below still applies to opt-in shaders.
@@ -591,6 +613,7 @@ fn emit_forms(
     {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            note_refusal(r);
             if why {
                 match r {
                     Ok((_, wave)) => wave_why!("WAVE64-RETRY {what}: wave {wave:?}"),
@@ -664,7 +687,7 @@ fn emit_forms(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return (again.map(|(shader, _)| shader), saw_wide_refusal.get());
                 }
             }
         }
@@ -729,7 +752,7 @@ fn emit_forms(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return (again.map(|(shader, _)| shader), saw_wide_refusal.get());
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -750,7 +773,7 @@ fn emit_forms(
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return (again.map(|(shader, _)| shader), saw_wide_refusal.get());
                         }
                     }
                 }
@@ -768,7 +791,7 @@ fn emit_forms(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return (local.map(|(shader, _)| shader), saw_wide_refusal.get());
                     }
                 }
             }
@@ -776,7 +799,7 @@ fn emit_forms(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return (local.map(|(shader, _)| shader), saw_wide_refusal.get());
                 }
             }
         }
@@ -788,14 +811,14 @@ fn emit_forms(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return (local.map(|(shader, _)| shader), saw_wide_refusal.get());
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return (local.map(|(shader, _)| shader), saw_wide_refusal.get());
                 }
             }
         }
@@ -808,6 +831,7 @@ fn emit_forms(
             if native.stage == HwStage::Cs && what == lower::LANE_MASK && wide_on =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            note_refusal(&again);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -829,17 +853,21 @@ fn emit_forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return (original, saw_wide_refusal.get());
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return (original, saw_wide_refusal.get());
     }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    let threaded = (|| -> Result<(HostShader, Option<u32>), ShaderError> {
+        let p = ir::thread_edges(p, &edges)?;
+        let st = structure::structure(&p)?;
+        let io = io::raise(&p, native)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        emit_program(c, native, &p, &st, &io, &res)
+    })();
+    note_refusal(&threaded);
+    (threaded.and_then(supported), saw_wide_refusal.get())
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
