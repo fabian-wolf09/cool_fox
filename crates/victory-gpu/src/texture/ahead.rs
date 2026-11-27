@@ -33,8 +33,45 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
+const MOST_HIGH_RAM: u64 = 128 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (8 << 20, 48);
+
+/// Maximum in-flight title bytes allowed on the async copy queue.
+/// Scales down dynamically under real memory pressure, rather than throttling
+/// unpressured 32 GiB systems to 32 MiB.
+fn max_inflight_bytes() -> u64 {
+    static CONFIGURED: OnceLock<u64> = OnceLock::new();
+    let base = *CONFIGURED.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_AHEAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 512) << 20)
+            .unwrap_or_else(|| if crate::residency::limited_host_ram() { MOST } else { MOST_HIGH_RAM })
+    });
+    if crate::residency::critical_commit() {
+        base.min(16 << 20)
+    } else if crate::residency::pressured() {
+        base.min(32 << 20)
+    } else {
+        base
+    }
+}
+
+/// Number of async copy-queue worker threads (`VICTORY_UPLOAD_AHEAD_THREADS`).
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_AHEAD_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 8))
+            .unwrap_or_else(|| {
+                let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+                if cpus >= 12 { 4 } else { 2 }
+            })
+    })
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -104,7 +141,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = max_inflight_bytes();
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -203,9 +240,20 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = worker_count();
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        // SAFETY: pseudo-handle of the calling worker thread.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        worker.work();
+                    })
+                    .ok()?;
             }
             Some(Queue(queue))
         })
