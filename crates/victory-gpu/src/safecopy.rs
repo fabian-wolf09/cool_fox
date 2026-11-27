@@ -134,6 +134,93 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_put512",
+    ".globl victory_safe_put512_at",
+    ".globl victory_safe_put512_after",
+    ".globl victory_safe_put512_failed",
+    // AVX-512F variant of `victory_safe_put`: 64 bytes (16 dwords) per step
+    // using native hardware masked store (`vmovdqu32`) instead of microcoded
+    // AVX2 `vpmaskmovd`. rcx dst, rdx was, r8 now, r9 64-byte blocks.
+    "victory_safe_put512:",
+    "test r9, r9",
+    "jz 4f",
+    "2:",
+    "vmovdqu64 zmm1, zmmword ptr [r8]",
+    "vpcmpd k1, zmm1, zmmword ptr [rdx], 4",
+    "kortestw k1, k1",
+    "jz 3f",
+    "victory_safe_put512_at:",
+    "vmovdqu32 zmmword ptr [rcx]{{k1}}, zmm1",
+    "victory_safe_put512_after:",
+    "nop",
+    "3:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec r9",
+    "jnz 2b",
+    "vzeroupper",
+    "4:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_put512_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_safe_merge512",
+    ".globl victory_safe_merge512_at",
+    ".globl victory_safe_merge512_after",
+    ".globl victory_safe_merge512_failed",
+    // AVX-512F+BW variant of `victory_safe_merge`: 64 bytes (one cache line)
+    // per step with native masked blend (`vmovdqu8`) and native masked dword
+    // store (`vmovdqu32`), eliminating `vpmaskmovd` overhead on Zen 5.
+    // rcx title, rdx now, r8 held, r9 64-byte blocks, [rsp+40] counts.
+    "victory_safe_merge512:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "test r9, r9",
+    "jz 6f",
+    "2:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vpcmpb k1, zmm0, zmmword ptr [r8], 4",
+    "kortestq k1, k1",
+    "jz 5f",
+    "victory_safe_merge512_at:",
+    "vmovdqu64 zmm2, zmmword ptr [rcx]",
+    "vmovdqu64 zmm3, zmm2",
+    "vmovdqu8 zmm3{{k1}}, zmm0",
+    "vpcmpd k2, zmm3, zmm2, 4",
+    "kmovw eax, k2",
+    "test eax, eax",
+    "jz 4f",
+    "vmovdqu32 zmmword ptr [rcx]{{k2}}, zmm3",
+    "victory_safe_merge512_after:",
+    "popcnt eax, eax",
+    "add r11, rax",
+    "4:",
+    // Count changed 32-byte blocks (matching `victory_safe_merge`'s `counts[0]`).
+    "kshiftrq k2, k1, 32",
+    "kmovd eax, k1",
+    "neg eax",
+    "adc r10, 0",
+    "kmovd eax, k2",
+    "neg eax",
+    "adc r10, 0",
+    "vmovdqu64 zmmword ptr [r8], zmm0",
+    "5:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec r9",
+    "jnz 2b",
+    "6:",
+    "victory_safe_merge512_failed:",
+    "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rax], r10",
+    "mov qword ptr [rax + 8], r11",
+    "mov rax, r9",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -149,6 +236,14 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_put512(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
+    fn victory_safe_put512_at();
+    fn victory_safe_put512_after();
+    fn victory_safe_put512_failed();
+    fn victory_safe_merge512(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
+    fn victory_safe_merge512_at();
+    fn victory_safe_merge512_after();
+    fn victory_safe_merge512_failed();
 }
 
 /// What [`merge`] did.
@@ -224,6 +319,22 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
             }
             at += n;
+        } else if left >= 64
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            let blocks = left / 64;
+            // SAFETY: whole 64-byte blocks of the stretch, inside one 4 KiB page.
+            let stuck = unsafe { victory_safe_merge512(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            if stuck != 0 {
+                out.there = false;
+                if take {
+                    let from = at + (blocks - stuck) * 64;
+                    // SAFETY: the blocks that were not done.
+                    unsafe { std::ptr::copy_nonoverlapping(now.add(from), held.add(from), stuck * 64) };
+                }
+            }
+            at += blocks * 64;
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
@@ -249,7 +360,35 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{
+        __m256i, __m512i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256,
+        _mm256_xor_si256, _mm512_loadu_si512, _mm512_or_si512, _mm512_setzero_si512, _mm512_test_epi64_mask,
+        _mm512_xor_si512,
+    };
+    /// # Safety
+    /// [`differ`]'s; the processor has AVX-512F.
+    #[target_feature(enable = "avx512f")]
+    unsafe fn blocks512(a: *const u8, b: *const u8, n: usize) -> bool {
+        let mut at = 0;
+        while at < n {
+            let mut any = _mm512_setzero_si512();
+            for k in at..n.min(at + 4) {
+                // SAFETY: block `k`, inside both.
+                let (x, y) = unsafe {
+                    (
+                        _mm512_loadu_si512(a.add(k * 64).cast::<__m512i>()),
+                        _mm512_loadu_si512(b.add(k * 64).cast::<__m512i>()),
+                    )
+                };
+                any = _mm512_or_si512(any, _mm512_xor_si512(x, y));
+            }
+            if _mm512_test_epi64_mask(any, any) != 0 {
+                return true;
+            }
+            at += 4;
+        }
+        false
+    }
     /// # Safety
     /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
     #[target_feature(enable = "avx2")]
@@ -271,12 +410,25 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
         }
         false
     }
-    // SAFETY: the caller's.
-    if unsafe { blocks(a, b, len / 32) } {
-        return true;
+    let mut done = 0usize;
+    if len >= 64 && std::arch::is_x86_feature_detected!("avx512f") {
+        let n64 = len / 64;
+        // SAFETY: the caller's.
+        if unsafe { blocks512(a, b, n64) } {
+            return true;
+        }
+        done = n64 * 64;
+    }
+    let n32 = (len - done) / 32;
+    if n32 > 0 {
+        // SAFETY: the caller's.
+        if unsafe { blocks(a.add(done), b.add(done), n32) } {
+            return true;
+        }
+        done += n32 * 32;
     }
     // SAFETY: the bytes behind the blocks.
-    (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+    (done..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
@@ -291,14 +443,23 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     let n = now.len();
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);
-    let blocks = (n - head) / 32;
-    let tail = head + blocks * 32;
+    let mut pos = head;
     let mut all = true;
-    if blocks > 0 {
+    if n - pos >= 64 && std::arch::is_x86_feature_detected!("avx512f") {
+        let blocks64 = (n - pos) / 64;
         // SAFETY: the two slices hold the blocks; the destination's faults
         // leave through the failing exit.
-        all &= unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
+        all &= unsafe { victory_safe_put512(dst.add(pos), was[pos..].as_ptr(), now[pos..].as_ptr(), blocks64) != 0 };
+        pos += blocks64 * 64;
     }
+    let blocks32 = (n - pos) / 32;
+    if blocks32 > 0 {
+        // SAFETY: the two slices hold the blocks; the destination's faults
+        // leave through the failing exit.
+        all &= unsafe { victory_safe_put(dst.add(pos), was[pos..].as_ptr(), now[pos..].as_ptr(), blocks32) != 0 };
+        pos += blocks32 * 32;
+    }
+    let tail = pos;
     let single = |from: usize, to: usize| {
         let mut all = true;
         let mut i = from;
@@ -354,8 +515,16 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_put512_at as *const () as usize, victory_safe_put512_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_put512_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_merge512_at as *const () as usize, victory_safe_merge512_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_merge512_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -615,7 +784,7 @@ mod tests {
 
     #[test]
     fn differences_are_seen_wherever_they_are() {
-        for len in [0usize, 1, 31, 32, 33, 127, 128, 129, 200] {
+        for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257, 300] {
             let a = vec![7u8; len];
             // SAFETY: the vectors' bytes.
             assert!(!unsafe { differ(a.as_ptr(), a.clone().as_ptr(), len) });

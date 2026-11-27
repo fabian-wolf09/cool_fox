@@ -168,6 +168,11 @@ pub(super) fn folded(result: u32) -> u32 {
 /// that holds `bytes` (a multiple of 16 of them), as [`folded`].
 pub(super) fn hash(bytes: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        // SAFETY: the feature is there.
+        return unsafe { hash_avx512(bytes) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature is there.
         return unsafe { hash_avx2(bytes) };
@@ -209,6 +214,38 @@ fn hash_plain(bytes: &[u8]) -> u32 {
     for row in bytes.chunks(1024) {
         tail(&mut parts, row);
     }
+    finish(&parts)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn hash_avx512(bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let mut parts = seeds();
+    let rows = bytes.chunks_exact(1024);
+    let rest = rows.remainder();
+    let mul = _mm512_setr_epi32(
+        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+    );
+    let state = parts.as_mut_ptr().cast::<__m512i>();
+    for row in rows {
+        let from = row.as_ptr().cast::<__m512i>();
+        for k in 0..16 {
+            // SAFETY: four threads' hashes of 16 bytes each, and their 64 of
+            // the row's 1,024 bytes.
+            unsafe {
+                let h = _mm512_xor_si512(_mm512_loadu_si512(state.add(k)), _mm512_loadu_si512(from.add(k)));
+                let x = _mm512_mullo_epi32(h, mul);
+                // y, z, w, x within each 128-bit lane.
+                let turned = _mm512_shuffle_epi32::<0b00_11_10_01>(x);
+                _mm512_storeu_si512(state.add(k), _mm512_xor_si512(turned, _mm512_srli_epi32::<15>(x)));
+            }
+        }
+    }
+    tail(&mut parts, rest);
     finish(&parts)
 }
 

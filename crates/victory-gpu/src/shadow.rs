@@ -1372,9 +1372,10 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
-// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
-const DIFF_CHUNK: usize = 32;
+// Fixed-size equality compiles to wide SIMD comparisons on Windows x64
+// (single 512-bit compare on Zen 5 / AVX-512). Only the first or last
+// unequal chunk needs a byte-wise search.
+const DIFF_CHUNK: usize = 64;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
@@ -2167,11 +2168,87 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the processor has AVX-512F, and the lengths are the same.
+            return unsafe { word_runs_avx512(title, held) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2, and the lengths are the same.
+            return unsafe { word_runs_avx2(title, held) };
+        }
     }
     dword_runs(at, title, held, 0)
+}
+
+/// # Safety
+/// AVX-512F, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn word_runs_avx512(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        // SAFETY: inside both slices (`i + 256 <= n`).
+        let mut differ = unsafe {
+            let m0 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(title.as_ptr().add(i).cast()),
+                _mm512_loadu_si512(held.as_ptr().add(i).cast()),
+            );
+            let m1 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(title.as_ptr().add(i + 64).cast()),
+                _mm512_loadu_si512(held.as_ptr().add(i + 64).cast()),
+            );
+            let m2 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(title.as_ptr().add(i + 128).cast()),
+                _mm512_loadu_si512(held.as_ptr().add(i + 128).cast()),
+            );
+            let m3 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(title.as_ptr().add(i + 192).cast()),
+                _mm512_loadu_si512(held.as_ptr().add(i + 192).cast()),
+            );
+            u64::from(m0) | (u64::from(m1) << 16) | (u64::from(m2) << 32) | (u64::from(m3) << 48)
+        };
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 64 <= n {
+        // SAFETY: inside both slices (`i + 64 <= n`).
+        let mut differ = u32::from(unsafe {
+            _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(title.as_ptr().add(i).cast()),
+                _mm512_loadu_si512(held.as_ptr().add(i).cast()),
+            )
+        });
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            differ &= u32::MAX << (first + count);
+        }
+        i += 64;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
 }
 
 /// # Safety

@@ -55,16 +55,181 @@ fn choose() -> usize {
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
-    let chosen = match CHOSEN.load(core::sync::atomic::Ordering::Relaxed) {
-        0 => choose(),
-        c => c,
-    };
-    if chosen == 1 {
-        // SAFETY: as the caller promised.
-        return unsafe { sse2(a, b, n) };
+    #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+    {
+        // SAFETY: native 512-bit AVX-512BW+VL build (e.g. Zen 5) compares 64 bytes
+        // per instruction inline without an indirect call into vcruntime140.dll.
+        return unsafe { avx512(a, b, n) };
     }
-    // SAFETY: the C runtime's `memcmp`, with what the caller passed.
-    unsafe { core::mem::transmute::<usize, Compare>(chosen)(a, b, n) }
+    #[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+    {
+        let chosen = match CHOSEN.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => choose(),
+            c => c,
+        };
+        if chosen == 1 {
+            // SAFETY: as the caller promised.
+            return unsafe { sse2(a, b, n) };
+        }
+        // SAFETY: the C runtime's `memcmp`, with what the caller passed.
+        unsafe { core::mem::transmute::<usize, Compare>(chosen)(a, b, n) }
+    }
+}
+
+/// Native 512-bit AVX-512BW+VL `memcmp`: 256 bytes/iteration (4×64B) for large
+/// scans (descriptor heaps, changed-page runs) with low-overhead overlapping
+/// SIMD/scalar tails for small fixed-size records (e.g. 32-byte descriptors).
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vl"))]
+#[inline(always)]
+unsafe fn avx512(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
+    use core::arch::x86_64::{
+        __m128i, __m256i, __m512i, _mm_cmpneq_epu8_mask, _mm_loadu_si128, _mm256_cmpneq_epu8_mask,
+        _mm256_loadu_si256, _mm512_cmpneq_epu8_mask, _mm512_loadu_si512,
+    };
+    let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
+    // SAFETY: caller guarantees `n` readable bytes at `a` and `b`; all loads stay
+    // strictly inside `[0, n)`.
+    unsafe {
+        let diff_at = |k: usize| -> i32 { i32::from(*a.add(k)) - i32::from(*b.add(k)) };
+        if n >= 64 {
+            let mut i = 0usize;
+            while i + 256 <= n {
+                let m0 = _mm512_cmpneq_epu8_mask(
+                    _mm512_loadu_si512(a.add(i).cast::<__m512i>()),
+                    _mm512_loadu_si512(b.add(i).cast::<__m512i>()),
+                );
+                let m1 = _mm512_cmpneq_epu8_mask(
+                    _mm512_loadu_si512(a.add(i + 64).cast::<__m512i>()),
+                    _mm512_loadu_si512(b.add(i + 64).cast::<__m512i>()),
+                );
+                let m2 = _mm512_cmpneq_epu8_mask(
+                    _mm512_loadu_si512(a.add(i + 128).cast::<__m512i>()),
+                    _mm512_loadu_si512(b.add(i + 128).cast::<__m512i>()),
+                );
+                let m3 = _mm512_cmpneq_epu8_mask(
+                    _mm512_loadu_si512(a.add(i + 192).cast::<__m512i>()),
+                    _mm512_loadu_si512(b.add(i + 192).cast::<__m512i>()),
+                );
+                if (m0 | m1 | m2 | m3) != 0 {
+                    if m0 != 0 {
+                        return diff_at(i + m0.trailing_zeros() as usize);
+                    }
+                    if m1 != 0 {
+                        return diff_at(i + 64 + m1.trailing_zeros() as usize);
+                    }
+                    if m2 != 0 {
+                        return diff_at(i + 128 + m2.trailing_zeros() as usize);
+                    }
+                    return diff_at(i + 192 + m3.trailing_zeros() as usize);
+                }
+                i += 256;
+            }
+            while i + 64 <= n {
+                let m = _mm512_cmpneq_epu8_mask(
+                    _mm512_loadu_si512(a.add(i).cast::<__m512i>()),
+                    _mm512_loadu_si512(b.add(i).cast::<__m512i>()),
+                );
+                if m != 0 {
+                    return diff_at(i + m.trailing_zeros() as usize);
+                }
+                i += 64;
+            }
+            if i == n {
+                return 0;
+            }
+            let tail = n - 64;
+            let m = _mm512_cmpneq_epu8_mask(
+                _mm512_loadu_si512(a.add(tail).cast::<__m512i>()),
+                _mm512_loadu_si512(b.add(tail).cast::<__m512i>()),
+            );
+            return if m != 0 { diff_at(tail + m.trailing_zeros() as usize) } else { 0 };
+        }
+        if n >= 32 {
+            let m0 = _mm256_cmpneq_epu8_mask(
+                _mm256_loadu_si256(a.cast::<__m256i>()),
+                _mm256_loadu_si256(b.cast::<__m256i>()),
+            );
+            if m0 != 0 {
+                return diff_at(m0.trailing_zeros() as usize);
+            }
+            if n == 32 {
+                return 0;
+            }
+            let tail = n - 32;
+            let m1 = _mm256_cmpneq_epu8_mask(
+                _mm256_loadu_si256(a.add(tail).cast::<__m256i>()),
+                _mm256_loadu_si256(b.add(tail).cast::<__m256i>()),
+            );
+            return if m1 != 0 { diff_at(tail + m1.trailing_zeros() as usize) } else { 0 };
+        }
+        if n >= 16 {
+            let m0 = _mm_cmpneq_epu8_mask(
+                _mm_loadu_si128(a.cast::<__m128i>()),
+                _mm_loadu_si128(b.cast::<__m128i>()),
+            );
+            if m0 != 0 {
+                return diff_at(m0.trailing_zeros() as usize);
+            }
+            if n == 16 {
+                return 0;
+            }
+            let tail = n - 16;
+            let m1 = _mm_cmpneq_epu8_mask(
+                _mm_loadu_si128(a.add(tail).cast::<__m128i>()),
+                _mm_loadu_si128(b.add(tail).cast::<__m128i>()),
+            );
+            return if m1 != 0 { diff_at(tail + m1.trailing_zeros() as usize) } else { 0 };
+        }
+        if n >= 8 {
+            let x0 = a.cast::<u64>().read_unaligned().to_be();
+            let y0 = b.cast::<u64>().read_unaligned().to_be();
+            if x0 != y0 {
+                return if x0 < y0 { -1 } else { 1 };
+            }
+            if n == 8 {
+                return 0;
+            }
+            let tail = n - 8;
+            let x1 = a.add(tail).cast::<u64>().read_unaligned().to_be();
+            let y1 = b.add(tail).cast::<u64>().read_unaligned().to_be();
+            return if x1 == y1 {
+                0
+            } else if x1 < y1 {
+                -1
+            } else {
+                1
+            };
+        }
+        if n >= 4 {
+            let x0 = a.cast::<u32>().read_unaligned().to_be();
+            let y0 = b.cast::<u32>().read_unaligned().to_be();
+            if x0 != y0 {
+                return if x0 < y0 { -1 } else { 1 };
+            }
+            if n == 4 {
+                return 0;
+            }
+            let tail = n - 4;
+            let x1 = a.add(tail).cast::<u32>().read_unaligned().to_be();
+            let y1 = b.add(tail).cast::<u32>().read_unaligned().to_be();
+            return if x1 == y1 {
+                0
+            } else if x1 < y1 {
+                -1
+            } else {
+                1
+            };
+        }
+        let mut i = 0usize;
+        while i < n {
+            let (x, y) = (core::ptr::read_volatile(a.add(i)), core::ptr::read_volatile(b.add(i)));
+            if x != y {
+                return i32::from(x) - i32::from(y);
+            }
+            i += 1;
+        }
+        0
+    }
 }
 
 /// Ours: sixteen bytes a step with SSE2.
@@ -137,12 +302,14 @@ mod tests {
 
     #[test]
     fn agrees_with_a_byte_at_a_time_at_every_length_and_place() {
-        let base: Vec<u8> = (0..300u32).map(|i| (i * 37 % 251) as u8).collect();
-        for len in 0..200 {
+        let base: Vec<u8> = (0..600u32).map(|i| (i * 37 % 251) as u8).collect();
+        let lengths = (0..200usize).chain([255, 256, 257, 319, 320, 321, 511, 512, 513]);
+        for len in lengths {
             for offset in 0..3 {
                 let a = &base[offset..offset + len];
                 // SAFETY: both slices hold `len` bytes.
                 assert_eq!(unsafe { super::sse2(a.as_ptr().cast(), a.as_ptr().cast(), len) }, 0);
+                assert_eq!(unsafe { super::memcmp(a.as_ptr().cast(), a.as_ptr().cast(), len) }, 0);
                 for at in 0..len {
                     for delta in [1u8, 0x80, 0xFF] {
                         let mut b = a.to_vec();
