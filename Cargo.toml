@@ -85,10 +85,11 @@ mem_replace_with_default = "allow"
 opt-level = 2
 
 [profile.release]
+opt-level = 3
 debug = "line-tables-only"
-# One codegen unit and thin LTO: the port spends its time hashing, copying and
-# translating, so cross-crate inlining pays for the slower build.
-lto = "thin"
+# One codegen unit and full LTO: the port spends its time hashing, copying and
+# translating, so whole-program cross-crate inlining pays for the slower build.
+lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`

@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[target.x86_64-pc-windows-msvc]
+# Tune codegen for the local host CPU (AMD Ryzen 7 9700X / Zen 5:
+# native 512-bit AVX-512, BMI1/BMI2, FMA, POPCNT, LZCNT).
+rustflags = ["-C", "target-cpu=native"]
