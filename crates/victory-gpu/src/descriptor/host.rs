@@ -4857,8 +4857,15 @@ impl Copied<'_> {
 /// The records (`step` bytes each, the first is slot `first`) that differ
 /// between `last` and `records` (of one length) go into `out` and `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+/// time (or eight 32-byte records per loop with AVX-512F+AVX2).
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX-512F and AVX2 were verified above, and `changed_records_32_avx512`
+        // only reads/writes within `last.len().min(records.len()) / 32 * 32` bytes.
+        unsafe { changed_records_32_avx512(last, records, first, out) };
+        return;
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -4874,13 +4881,91 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+/// Native 512-bit AVX-512 fast path for 32-byte descriptor record diffs:
+/// compares 8 slots (256 bytes = 4 ZMM registers) per iteration and copies
+/// only differing 32-byte slots via single YMM load/stores.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx2")]
+unsafe fn changed_records_32_avx512(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    use std::arch::x86_64::*;
+    let slots = last.len().min(records.len()) / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= slots {
+        let off = i * 32;
+        // SAFETY: `off + 256 <= slots * 32 <= last.len().min(records.len())`.
+        unsafe {
+            let m0 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(dst.add(off).cast()),
+                _mm512_loadu_si512(src.add(off).cast()),
+            );
+            let m1 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(dst.add(off + 64).cast()),
+                _mm512_loadu_si512(src.add(off + 64).cast()),
+            );
+            let m2 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(dst.add(off + 128).cast()),
+                _mm512_loadu_si512(src.add(off + 128).cast()),
+            );
+            let m3 = _mm512_cmpneq_epi32_mask(
+                _mm512_loadu_si512(dst.add(off + 192).cast()),
+                _mm512_loadu_si512(src.add(off + 192).cast()),
+            );
+            if (m0 | m1 | m2 | m3) != 0 {
+                for (k, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                    if m == 0 {
+                        continue;
+                    }
+                    let base_slot = i + k * 2;
+                    if (m & 0x00FF) != 0 {
+                        let p = base_slot * 32;
+                        _mm256_storeu_si256(dst.add(p).cast(), _mm256_loadu_si256(src.add(p).cast()));
+                        out.push(first + base_slot as u32);
+                    }
+                    if (m & 0xFF00) != 0 {
+                        let p = (base_slot + 1) * 32;
+                        _mm256_storeu_si256(dst.add(p).cast(), _mm256_loadu_si256(src.add(p).cast()));
+                        out.push(first + (base_slot + 1) as u32);
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < slots {
+        let p = i * 32;
+        // SAFETY: `p + 32 <= slots * 32 <= last.len().min(records.len())`.
+        unsafe {
+            let a = _mm256_loadu_si256(dst.add(p).cast());
+            let b = _mm256_loadu_si256(src.add(p).cast());
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != -1 {
+                _mm256_storeu_si256(dst.add(p).cast(), b);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
     use super::changed_records;
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 5),
+            (32, 7),
+            (32, 8),
+            (32, 9),
+            (32, 17),
+            (32, 31),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
